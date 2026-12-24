@@ -49,6 +49,31 @@ func TestParseFlagsJobsDefaultAndOverride(t *testing.T) {
 	}
 }
 
+func TestParseFlagsFilterOptions(t *testing.T) {
+	defaultConfig := parseFlagsForTest(t, []string{"ctags-lsp"})
+	if !defaultConfig.respectGitignore {
+		t.Fatal("expected respect_gitignore to default to true")
+	}
+
+	config := parseFlagsForTest(t, []string{
+		"ctags-lsp",
+		"--respect-gitignore=false",
+		"--ignore-dir", "ignored",
+		"--ignore-dir=build",
+		"--exclude-pattern", "generated/**",
+		"--exclude-pattern=*.gen.go",
+	})
+	if config.respectGitignore {
+		t.Fatal("expected respect_gitignore to be false")
+	}
+	if !reflect.DeepEqual([]string(config.ignoreDirs), []string{"ignored", "build"}) {
+		t.Fatalf("unexpected ignore dirs: %v", config.ignoreDirs)
+	}
+	if !reflect.DeepEqual([]string(config.excludePatterns), []string{"generated/**", "*.gen.go"}) {
+		t.Fatalf("unexpected exclude patterns: %v", config.excludePatterns)
+	}
+}
+
 func TestRunBenchmarkUsesCWD(t *testing.T) {
 	tempDir := t.TempDir()
 	sourcePath := filepath.Join(tempDir, "bench.go")
@@ -127,8 +152,7 @@ func newTestServer(t *testing.T) *Server {
 func initializeServer(t *testing.T, server *Server, rootPath string) rpcSuccessEnvelope {
 	t.Helper()
 
-	rootURI := "file://" + filepath.ToSlash(rootPath)
-	return initializeServerWithParams(t, server, InitializeParams{RootURI: rootURI})
+	return initializeServerWithParams(t, server, InitializeParams{RootURI: pathToFileURI(rootPath)})
 }
 
 func initializeServerWithParams(t *testing.T, server *Server, params InitializeParams) rpcSuccessEnvelope {
@@ -195,9 +219,10 @@ func parseLSPResponse(t *testing.T, raw string) rpcSuccessEnvelope {
 	}
 
 	body := parts[1]
-	if contentLength != len(body) {
+	if len(body) < contentLength {
 		t.Fatalf("expected Content-Length %d, got %d", contentLength, len(body))
 	}
+	body = body[:contentLength]
 
 	var resp rpcSuccessEnvelope
 	if err := json.Unmarshal([]byte(body), &resp); err != nil {
@@ -231,9 +256,10 @@ func parseLSPResult(t *testing.T, raw string) rpcResultEnvelope {
 	}
 
 	body := parts[1]
-	if contentLength != len(body) {
+	if len(body) < contentLength {
 		t.Fatalf("expected Content-Length %d, got %d", contentLength, len(body))
 	}
+	body = body[:contentLength]
 
 	var resp rpcResultEnvelope
 	if err := json.Unmarshal([]byte(body), &resp); err != nil {
@@ -267,9 +293,10 @@ func parseLSPErrorResponse(t *testing.T, raw string) RPCErrorResponse {
 	}
 
 	body := parts[1]
-	if contentLength != len(body) {
+	if len(body) < contentLength {
 		t.Fatalf("expected Content-Length %d, got %d", contentLength, len(body))
 	}
+	body = body[:contentLength]
 
 	var resp RPCErrorResponse
 	if err := json.Unmarshal([]byte(body), &resp); err != nil {
@@ -359,7 +386,7 @@ func TestInitializeLSPRequest(t *testing.T) {
 	})
 
 	t.Run("server state", func(t *testing.T) {
-		expectedRootURI := "file://" + filepath.ToSlash(tempDir)
+		expectedRootURI := pathToFileURI(tempDir)
 		if server.rootURI != expectedRootURI {
 			t.Fatalf("expected root uri %q, got %q", expectedRootURI, server.rootURI)
 		}
@@ -373,7 +400,7 @@ func TestInitializeLSPRequest(t *testing.T) {
 			t.Fatal("expected tag entries from ctags scan")
 		}
 
-		path := "file://" + filepath.ToSlash(filepath.Join(tempDir, "hello.go"))
+		path := pathToFileURI(filepath.Join(tempDir, "hello.go"))
 		cases := []struct {
 			name   string
 			symbol string
@@ -712,6 +739,75 @@ func TestNormalizePath(t *testing.T) {
 	})
 }
 
+func TestWorkspaceFiltering(t *testing.T) {
+	newFilterServer := func(respectGitignore bool) *Server {
+		return &Server{
+			respectGitignore: respectGitignore,
+			ignoreDirs:       map[string]bool{"ignored": true},
+			excludePatterns:  []string{"generated/**", "*.gen.go"},
+		}
+	}
+
+	if !newFilterServer(true).isCustomExcludedPath(filepath.Join("ignored", "skip.go")) {
+		t.Fatal("expected custom ignored directory to be excluded")
+	}
+	if !newFilterServer(true).isCustomExcludedPath(filepath.Join("generated", "file.go")) {
+		t.Fatal("expected ** glob to exclude nested generated directory")
+	}
+	if !newFilterServer(true).isCustomExcludedPath(filepath.Join("src", "file.gen.go")) {
+		t.Fatal("expected basename glob to exclude matching file")
+	}
+	if newFilterServer(true).isCustomExcludedPath(filepath.Join("src", "main.go")) {
+		t.Fatal("expected regular source file to be included")
+	}
+
+	rootDir := t.TempDir()
+	files := []string{
+		filepath.Join(rootDir, "main.go"),
+		filepath.Join(rootDir, "ignored", "skip.go"),
+		filepath.Join(rootDir, "build", "out.go"),
+		filepath.Join(rootDir, "generated", "gen.go"),
+		filepath.Join(rootDir, "src", "file.gen.go"),
+	}
+	for _, filePath := range files {
+		if err := os.MkdirAll(filepath.Dir(filePath), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", filePath, err)
+		}
+		if err := os.WriteFile(filePath, []byte("package demo\n"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", filePath, err)
+		}
+	}
+
+	t.Setenv("PATH", t.TempDir())
+	server := newFilterServer(true)
+	listed, err := server.listWorkspaceFiles(rootDir)
+	if err != nil {
+		t.Fatalf("list workspace files: %v", err)
+	}
+	sort.Strings(listed)
+	if !reflect.DeepEqual(listed, []string{files[0]}) {
+		t.Fatalf("expected only main.go, got %v", listed)
+	}
+	if server.isFileIncludedInWorkspace(rootDir, files[1]) {
+		t.Fatal("expected custom ignored directory file to be filtered on open")
+	}
+	if server.isFileIncludedInWorkspace(rootDir, files[2]) {
+		t.Fatal("expected default ignored build directory to be filtered on open")
+	}
+
+	includeIgnored := newFilterServer(false)
+	listed, err = includeIgnored.listWorkspaceFiles(rootDir)
+	if err != nil {
+		t.Fatalf("list workspace files without gitignore: %v", err)
+	}
+	sort.Strings(listed)
+	expected := []string{files[0], files[2]}
+	sort.Strings(expected)
+	if !reflect.DeepEqual(listed, expected) {
+		t.Fatalf("expected build file to be included when gitignore disabled, got %v", listed)
+	}
+}
+
 func TestPathToFileURI(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nested dir", "file#1.go")
 	got := pathToFileURI(path)
@@ -911,6 +1007,9 @@ func TestCtagsArgs(t *testing.T) {
 }
 
 func TestScanFileParsesExtendedCtagsFields(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a POSIX shell script")
+	}
 	tempDir := t.TempDir()
 	sourcePath := filepath.Join(tempDir, "sample.go")
 	if err := os.WriteFile(sourcePath, []byte("package demo\n\nfunc Run() {}\n"), 0o644); err != nil {
@@ -986,6 +1085,9 @@ JSON`)
 }
 
 func TestListWorkspaceFilesCommandOrder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses POSIX shell scripts to fake fd/rg/git")
+	}
 	t.Run("fd wins", func(t *testing.T) {
 		workspaceRoot := t.TempDir()
 		binDir := t.TempDir()

@@ -11,11 +11,15 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	pathpkg "path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 // -- ### Main ###
@@ -45,16 +49,26 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, checkCtags fu
 		return 1
 	}
 
+	ignoredDirs := make(map[string]bool)
+	for _, dir := range config.ignoreDirs {
+		if name := strings.ToLower(strings.TrimSpace(dir)); name != "" {
+			ignoredDirs[name] = true
+		}
+	}
+
 	server := &Server{
 		cache: FileCache{
 			content: make(map[string][]string),
 		},
-		rootlessTags: make(map[string][]TagEntry),
-		ctagsBin:     config.ctagsBin,
-		tagfilePath:  config.tagfilePath,
-		languages:    config.languages,
-		jobs:         config.jobs,
-		output:       stdout,
+		rootlessTags:     make(map[string][]TagEntry),
+		ctagsBin:         config.ctagsBin,
+		tagfilePath:      config.tagfilePath,
+		languages:        config.languages,
+		jobs:             config.jobs,
+		respectGitignore: config.respectGitignore,
+		ignoreDirs:       ignoredDirs,
+		excludePatterns:  append([]string(nil), config.excludePatterns...),
+		output:           stdout,
 	}
 
 	if config.benchmark {
@@ -74,7 +88,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, checkCtags fu
 }
 
 func parseFlags(args []string, output io.Writer) (*Config, error) {
-	config := &Config{}
+	config := &Config{respectGitignore: true}
 
 	flagset := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	flagset.SetOutput(output)
@@ -87,6 +101,9 @@ func parseFlags(args []string, output io.Writer) (*Config, error) {
 	flagset.StringVar(&config.tagfilePath, "tagfile", "", "")
 	flagset.StringVar(&config.languages, "languages", "", "")
 	flagset.IntVar(&config.jobs, "jobs", 8, "")
+	flagset.BoolVar(&config.respectGitignore, "respect-gitignore", true, "")
+	flagset.Var(&config.ignoreDirs, "ignore-dir", "")
+	flagset.Var(&config.excludePatterns, "exclude-pattern", "")
 
 	if err := flagset.Parse(args[1:]); err != nil {
 		return nil, err
@@ -106,12 +123,16 @@ Usage:
   %s [options]
 
 Options:
-  --help               Show this help message
-  --version            Show version information
-  --ctags-bin <name>   Use custom ctags binary name (default: ctags)
-  --tagfile <path>     Use tagfile instead of scanning
-  --languages <value>  Pass through language filter list to ctags
-  --jobs <value>       Number of ctags processes (default: 8)
+  --help                     Show this help message
+  --version                  Show version information
+  --ctags-bin <name>         Use custom ctags binary name (default: ctags)
+  --tagfile <path>           Use tagfile instead of scanning
+  --languages <value>        Pass through language filter list to ctags
+  --jobs <value>             Number of ctags processes (default: 8)
+  --respect-gitignore[=bool] Respect .gitignore during workspace scanning (default: true)
+  --ignore-dir <name>        Exclude a directory name anywhere in the workspace (repeatable)
+  --exclude-pattern <glob>   Exclude workspace-relative paths matching a glob (repeatable;
+                             supports * ? [] and **)
 `, program)
 }
 
@@ -164,12 +185,26 @@ func serve(r io.Reader, server *Server) error {
 
 // Config holds values parsed from command-line flags.
 type Config struct {
-	showVersion bool
-	benchmark   bool
-	ctagsBin    string
-	tagfilePath string
-	languages   string
-	jobs        int
+	showVersion      bool
+	benchmark        bool
+	ctagsBin         string
+	tagfilePath      string
+	languages        string
+	jobs             int
+	respectGitignore bool
+	ignoreDirs       stringListFlag
+	excludePatterns  stringListFlag
+}
+
+type stringListFlag []string
+
+func (flagValues *stringListFlag) String() string {
+	return strings.Join(*flagValues, ",")
+}
+
+func (flagValues *stringListFlag) Set(value string) error {
+	*flagValues = append(*flagValues, value)
+	return nil
 }
 
 var version = "self compiled" // Populated with -X main.version
@@ -232,7 +267,7 @@ func handleInitialize(server *Server, req RPCRequest) {
 	}
 
 	if rootURI != "" {
-		if err := server.setRootURI(rootURI); err != nil {
+		if err := server.prepareRootURI(rootURI); err != nil {
 			server.sendError(req.ID, -32602, "Invalid params", err.Error())
 			return
 		}
@@ -260,6 +295,13 @@ func handleInitialize(server *Server, req RPCRequest) {
 
 	server.sendResult(req.ID, result)
 	server.initialized = true
+
+	if rootURI != "" {
+		server.logDetail("ctags-lsp %s ready; workspace: %s", version, fileURIToPath(rootURI))
+		server.scanWorkspaceWithLogging(rootURI)
+	} else {
+		server.logDetail("ctags-lsp %s ready; no workspace root provided (will scan opened files)", version)
+	}
 }
 
 func selectRootURI(params InitializeParams) (string, error) {
@@ -292,7 +334,7 @@ func selectRootURI(params InitializeParams) (string, error) {
 	return "", nil
 }
 
-func (server *Server) setRootURI(rootURI string) error {
+func (server *Server) prepareRootURI(rootURI string) error {
 	server.rootURI = rootURI
 	if server.tagfilePath != "" {
 		tagsPath := resolveTagfilePath(rootURI, server.tagfilePath)
@@ -301,10 +343,23 @@ func (server *Server) setRootURI(rootURI string) error {
 			return fmt.Errorf("Requested tagfile unavailable: %w", err)
 		}
 	}
+	return nil
+}
+
+func (server *Server) scanWorkspaceWithLogging(rootURI string) {
+	server.logInfo("workspace indexing started: %s", fileURIToPath(rootURI))
 	if err := server.scanWorkspace(rootURI); err != nil {
+		server.logError("workspace indexing failed: %v", err)
 		// Only happens when workspace is empty, which is not critical. Notify and continue.
 		server.showMessage(fmt.Errorf("error while scanning workspace: %v", err))
 	}
+}
+
+func (server *Server) setRootURI(rootURI string) error {
+	if err := server.prepareRootURI(rootURI); err != nil {
+		return err
+	}
+	server.scanWorkspaceWithLogging(rootURI)
 	return nil
 }
 
@@ -332,6 +387,7 @@ func handleDidOpen(server *Server, req RPCRequest) {
 	server.cache.mutex.Lock()
 	server.cache.content[normalizedURI] = content
 	server.cache.mutex.Unlock()
+	server.logDetail("opened file: %s", fileURIToPath(normalizedURI))
 
 	if server.rootURI == "" {
 		filePath := fileURIToPath(normalizedURI)
@@ -349,6 +405,16 @@ func handleDidOpen(server *Server, req RPCRequest) {
 		if err := server.scanRootlessFile(normalizedURI); err != nil {
 			// ctags command failed. Very unlikely. Notify and continue.
 			server.showMessage(fmt.Errorf("error scanning rootless file %s: %v", normalizedURI, err))
+		}
+	} else if server.rootURI != "" {
+		// Refresh tags for new or externally modified workspace files when they are opened,
+		// but respect the same ignore rules used for the initial workspace scan.
+		if !server.isFileIncludedInWorkspace(fileURIToPath(server.rootURI), fileURIToPath(normalizedURI)) {
+			server.logDetail("skipping filtered file: %s", fileURIToPath(normalizedURI))
+			return
+		}
+		if err := server.scanWorkspaceFile(normalizedURI); err != nil {
+			server.logError("error scanning opened file %s: %v", normalizedURI, err)
 		}
 	}
 }
@@ -408,6 +474,11 @@ func handleDidSave(server *Server, req RPCRequest) {
 			// ctags command failed. Very unlikely. Notify and continue.
 			server.showMessage(fmt.Errorf("error rescanning rootless file %s: %v", normalizedURI, err))
 		}
+		return
+	}
+
+	if !server.isFileIncludedInWorkspace(fileURIToPath(server.rootURI), fileURIToPath(normalizedURI)) {
+		server.logDetail("skipping filtered file: %s", fileURIToPath(normalizedURI))
 		return
 	}
 
@@ -534,6 +605,7 @@ func handleDefinition(server *Server, req RPCRequest) {
 
 	symbol, err := server.getCurrentWord(normalizedURI, params.Position)
 	if err != nil {
+		server.logDetail("definition: no symbol at %s:%d:%d (%v)", fileURIToPath(normalizedURI), params.Position.Line+1, params.Position.Character+1, err)
 		server.sendResult(req.ID, nil)
 		return
 	}
@@ -566,10 +638,14 @@ func handleDefinition(server *Server, req RPCRequest) {
 	}
 
 	if len(locations) == 0 {
+		server.logDetail("definition: %s -> not found", symbol)
 		server.sendResult(req.ID, nil)
 	} else if len(locations) == 1 {
+		loc := locations[0]
+		server.logDetail("definition: %s -> %s:%d", symbol, fileURIToPath(loc.URI), loc.Range.Start.Line+1)
 		server.sendResult(req.ID, locations[0])
 	} else {
+		server.logDetail("definition: %s -> %d locations, first: %s:%d", symbol, len(locations), fileURIToPath(locations[0].URI), locations[0].Range.Start.Line+1)
 		server.sendResult(req.ID, locations)
 	}
 }
@@ -704,6 +780,33 @@ func (server *Server) showMessage(err error) {
 	server.sendResponse(notification)
 }
 
+// logMessage sends a window/logMessage notification to the client so progress
+// is visible in the editor's language server log panel.
+func (server *Server) logMessage(messageType int, format string, args ...any) {
+	message := fmt.Sprintf(format, args...)
+	notification := RPCNotification{
+		Jsonrpc: "2.0",
+		Method:  "window/logMessage",
+		Params: ShowMessageParams{
+			Type:    messageType,
+			Message: message,
+		},
+	}
+	server.sendResponse(notification)
+}
+
+func (server *Server) logInfo(format string, args ...any) {
+	server.logMessage(messageTypeInfo, format, args...)
+}
+
+func (server *Server) logDetail(format string, args ...any) {
+	server.logMessage(messageTypeLog, format, args...)
+}
+
+func (server *Server) logError(format string, args ...any) {
+	server.logMessage(messageTypeError, format, args...)
+}
+
 // findRootMarkerDir searches for markerName starting from the file directory and walking upwards.
 func findRootMarkerDir(filePath, markerName string) (string, bool) {
 	dir := filepath.Dir(filePath)
@@ -761,7 +864,7 @@ func normalizeFileURI(uri string) (string, error) {
 		return "", fmt.Errorf("empty file URI")
 	}
 
-	path := filepath.Clean(filepath.FromSlash(parsed.Path))
+	path := uriPathToFsPath(parsed.Path)
 
 	absPath, err := filepath.Abs(path)
 	if err != nil {
@@ -775,7 +878,16 @@ func normalizeFileURI(uri string) (string, error) {
 // fileURIToPath expects normalized URIs.
 func fileURIToPath(uri string) string {
 	parsed, _ := url.Parse(uri)
-	return filepath.Clean(filepath.FromSlash(parsed.Path))
+	return uriPathToFsPath(parsed.Path)
+}
+
+// uriPathToFsPath converts a URL path (like "/C:/foo" on Windows) to a filesystem path.
+func uriPathToFsPath(raw string) string {
+	path := filepath.FromSlash(raw)
+	if runtime.GOOS == "windows" && len(path) >= 3 && (path[0] == '\\' || path[0] == '/') && path[2] == ':' {
+		path = path[1:]
+	}
+	return filepath.Clean(path)
 }
 
 func resolveTagfilePath(rootURI, tagfilePath string) string {
@@ -1024,7 +1136,12 @@ type ShowMessageParams struct {
 	Message string `json:"message"`
 }
 
-const messageTypeWarning = 2
+const (
+	messageTypeError   = 1
+	messageTypeWarning = 2
+	messageTypeInfo    = 3
+	messageTypeLog     = 4
+)
 
 // TagEntry matches the JSON entry shape produced by Universal Ctags `--output-format=json`.
 // Paths are normalized to absolute file:// URIs once ingested.
@@ -1048,17 +1165,21 @@ type TagEntry struct {
 }
 
 type Server struct {
-	tagEntries   []TagEntry
-	rootlessTags map[string][]TagEntry
-	rootURI      string
-	cache        FileCache
-	initialized  bool
-	ctagsBin     string
-	tagfilePath  string
-	languages    string
-	jobs         int
-	output       io.Writer
-	mutex        sync.Mutex
+	tagEntries       []TagEntry
+	rootlessTags     map[string][]TagEntry
+	rootURI          string
+	cache            FileCache
+	initialized      bool
+	ctagsBin         string
+	tagfilePath      string
+	languages        string
+	jobs             int
+	respectGitignore bool
+	ignoreDirs       map[string]bool
+	excludePatterns  []string
+	output           io.Writer
+	mutex            sync.Mutex
+	writeMutex       sync.Mutex
 }
 
 type FileCache struct {
@@ -1074,8 +1195,10 @@ type FileCache struct {
 // - a tagfile (when `--tagfile` is set).
 func (server *Server) scanWorkspace(rootURI string) error {
 	rootDir := fileURIToPath(rootURI)
+	started := time.Now()
 	if server.tagfilePath != "" {
 		tagsPath := resolveTagfilePath(rootURI, server.tagfilePath)
+		server.logInfo("loading tagfile: %s", tagsPath)
 		entries, err := parseTagfile(tagsPath)
 		if err != nil {
 			return err
@@ -1084,44 +1207,103 @@ func (server *Server) scanWorkspace(rootURI string) error {
 		server.mutex.Lock()
 		server.tagEntries = append(server.tagEntries, entries...)
 		server.mutex.Unlock()
+		server.logInfo("tagfile loaded: %d symbols in %.2fs", len(entries), time.Since(started).Seconds())
 		return nil
 	}
 
-	files, err := listWorkspaceFiles(rootDir)
+	listStarted := time.Now()
+	server.logInfo("discovering workspace files...")
+	ignoredDirsList := make([]string, 0, len(server.ignoreDirs))
+	for dir := range server.ignoreDirs {
+		ignoredDirsList = append(ignoredDirsList, dir)
+	}
+	sort.Strings(ignoredDirsList)
+	server.logDetail("file filters: respect_gitignore=%v, ignore_dirs=%v, exclude_patterns=%v",
+		server.respectGitignore, ignoredDirsList, server.excludePatterns)
+	files, err := server.listWorkspaceFiles(rootDir)
 	if err != nil {
 		return err
 	}
+	server.logInfo("workspace files discovered: %d files in %.2fs (root: %s)", len(files), time.Since(listStarted).Seconds(), rootDir)
 
-	chunks := buildCtagsChunksBySize(rootDir, files, server.jobs)
+	const filesPerBatch = 16
+	batchCount := (len(files) + filesPerBatch - 1) / filesPerBatch
+	if batchCount < 1 {
+		batchCount = 1
+	}
+	chunks := buildCtagsChunksBySize(rootDir, files, batchCount)
+	workerCount := min(server.jobs, len(chunks))
+	if workerCount < 1 {
+		workerCount = 1
+	}
+	server.logDetail("ctags scan started: %d batches, %d parallel workers, ctags: %s", len(chunks), workerCount, server.ctagsBin)
+
+	progressInterval := max(1, len(chunks)/10)
+
+	var completedFiles atomic.Int64
+	var completedSymbols atomic.Int64
+	var completedBatches atomic.Int64
+
+	jobs := make(chan int, len(chunks))
+	for i := range chunks {
+		jobs <- i
+	}
+	close(jobs)
+
 	var wg sync.WaitGroup
 	var workerErr error
 	var errOnce sync.Once
 
-	for _, chunk := range chunks {
+	for w := 0; w < workerCount; w++ {
 		wg.Add(1)
-		go func(chunk []string) {
+		go func() {
 			defer wg.Done()
+			for idx := range jobs {
+				chunk := chunks[idx]
+				batchStarted := time.Now()
+				relativePaths := make([]string, len(chunk))
+				for i, path := range chunk {
+					if rel, relErr := filepath.Rel(rootDir, path); relErr == nil {
+						relativePaths[i] = rel
+					} else {
+						relativePaths[i] = path
+					}
+				}
+				server.logDetail("[scan %d/%d] parsing %d files: %s", idx+1, len(chunks), len(chunk), strings.Join(relativePaths, ", "))
 
-			cmd := exec.Command(server.ctagsBin, server.ctagsArgs("-L", "-")...)
-			cmd.Dir = rootDir
-			cmd.Stdin = strings.NewReader(strings.Join(chunk, "\n"))
+				cmd := exec.Command(server.ctagsBin, server.ctagsArgs("-L", "-")...)
+				cmd.Dir = rootDir
+				cmd.Stdin = strings.NewReader(strings.Join(chunk, "\n"))
 
-			entries, err := server.runCtags(cmd, rootDir)
-			if err != nil {
-				// Abort the workspace scan because a failed ctags run means entries are incomplete.
-				errOnce.Do(func() { workerErr = err })
-				return
+				entries, err := server.runCtags(cmd, rootDir)
+				if err != nil {
+					server.logError("[scan %d/%d] failed: %v", idx+1, len(chunks), err)
+					// Abort the workspace scan because a failed ctags run means entries are incomplete.
+					errOnce.Do(func() { workerErr = err })
+					return
+				}
+				server.mutex.Lock()
+				server.tagEntries = append(server.tagEntries, entries...)
+				server.mutex.Unlock()
+
+				doneFiles := completedFiles.Add(int64(len(chunk)))
+				doneSymbols := completedSymbols.Add(int64(len(entries)))
+				doneBatches := completedBatches.Add(1)
+				server.logDetail("[scan %d/%d] done in %.2fs: %d files, %d symbols",
+					idx+1, len(chunks), time.Since(batchStarted).Seconds(), len(chunk), len(entries))
+				if doneBatches == 1 || doneBatches == int64(len(chunks)) || doneBatches%int64(progressInterval) == 0 {
+					server.logInfo("indexing progress: %d/%d batches, %d/%d files, %d symbols",
+						doneBatches, len(chunks), doneFiles, len(files), doneSymbols)
+				}
 			}
-			server.mutex.Lock()
-			server.tagEntries = append(server.tagEntries, entries...)
-			server.mutex.Unlock()
-		}(chunk)
+		}()
 	}
 
 	wg.Wait()
 	if workerErr != nil {
 		return workerErr
 	}
+	server.logInfo("workspace indexing complete: %d files, %d symbols in %.2fs", len(files), completedSymbols.Load(), time.Since(started).Seconds())
 	return nil
 }
 
@@ -1167,36 +1349,264 @@ func buildCtagsChunksBySize(workspaceRoot string, files []string, workers int) [
 	return chunks
 }
 
-// listWorkspaceFiles returns file paths using the first available tool.
-// These paths are not normalized and may be relative or absolute.
-func listWorkspaceFiles(workspaceRoot string) ([]string, error) {
-	output, err := exec.Command("fd", "--type", "file", ".", workspaceRoot).Output()
-	if err == nil {
-		return parseFileList("fd", output)
-	}
-
-	output, err = exec.Command("rg", "--files", workspaceRoot).Output()
-	if err == nil {
-		return parseFileList("rg", output)
-	}
-
-	output, err = exec.Command("git", "-C", workspaceRoot, "ls-files", "-co", "--exclude-standard").Output()
-	if err == nil {
-		return parseFileList("git", output)
-	}
-
-	// WalkDir fallback. Slow, but guaranteed to work everywhere.
+// listWorkspaceFiles returns file paths using the first available tool,
+// applying the server's configured filters.
+func (server *Server) listWorkspaceFiles(workspaceRoot string) ([]string, error) {
 	var files []string
-	filepath.WalkDir(workspaceRoot, func(path string, d fs.DirEntry, err error) error {
-		if err == nil && !d.IsDir() {
-			files = append(files, path)
+	var err error
+
+	if server.respectGitignore {
+		output, fdErr := exec.Command("fd", "--type", "file", ".", workspaceRoot).Output()
+		if fdErr == nil {
+			files, err = parseFileList("fd", output)
+		} else {
+			output, rgErr := exec.Command("rg", "--files", workspaceRoot).Output()
+			if rgErr == nil {
+				files, err = parseFileList("rg", output)
+			}
 		}
-		return nil
-	})
-	if len(files) == 0 {
+	}
+	if files == nil && err == nil {
+		if gitFiles, ok := server.listGitWorkspaceFiles(workspaceRoot); ok {
+			files = gitFiles
+		} else {
+			// Fallback for non-git workspaces or when git is unavailable.
+			err = filepath.WalkDir(workspaceRoot, func(path string, d fs.DirEntry, err error) error {
+				if err != nil {
+					return nil
+				}
+				if d.IsDir() {
+					name := strings.ToLower(d.Name())
+					if path != workspaceRoot && server.shouldSkipWalkDir(name) {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				files = append(files, path)
+				return nil
+			})
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	filtered := make([]string, 0, len(files))
+	for _, filePath := range files {
+		fullPath := filePath
+		if !filepath.IsAbs(fullPath) {
+			fullPath = filepath.Join(workspaceRoot, fullPath)
+		}
+		rel, relErr := filepath.Rel(workspaceRoot, fullPath)
+		if relErr == nil && server.isCustomExcludedPath(rel) {
+			continue
+		}
+		filtered = append(filtered, filePath)
+	}
+	if len(filtered) == 0 {
 		return nil, fmt.Errorf("empty workspace: no files found")
 	}
+	return filtered, nil
+}
+
+// listWorkspaceFiles keeps compatibility for callers/tests that use default filters.
+func listWorkspaceFiles(workspaceRoot string) ([]string, error) {
+	server := &Server{
+		respectGitignore: true,
+		ignoreDirs:       map[string]bool{},
+	}
+	return server.listWorkspaceFiles(workspaceRoot)
+}
+
+func (server *Server) shouldSkipWalkDir(name string) bool {
+	if isVcsDirName(name) || server.ignoreDirs[name] {
+		return true
+	}
+	if server.respectGitignore && isDefaultIgnoredDirName(name) {
+		return true
+	}
+	return false
+}
+
+func isVcsDirName(name string) bool {
+	switch name {
+	case ".git", ".svn", ".hg":
+		return true
+	}
+	return false
+}
+
+func isDefaultIgnoredDirName(name string) bool {
+	switch name {
+	case ".venv", "venv", "node_modules", "__pycache__",
+		".tox", ".pytest_cache", ".mypy_cache", ".idea", ".vs", ".vscode",
+		".cache", "target", "build", "dist", "out":
+		return true
+	}
+	return false
+}
+
+func (server *Server) isCustomExcludedPath(relPath string) bool {
+	relSlash := filepath.ToSlash(filepath.Clean(relPath))
+	parts := strings.Split(relSlash, "/")
+	for _, part := range parts[:len(parts)-1] {
+		if server.ignoreDirs[strings.ToLower(part)] {
+			return true
+		}
+	}
+	baseName := parts[len(parts)-1]
+	for _, rawPattern := range server.excludePatterns {
+		pattern := strings.TrimSpace(filepath.ToSlash(rawPattern))
+		if pattern == "" {
+			continue
+		}
+		if !strings.Contains(pattern, "/") {
+			if matched, _ := pathpkg.Match(pattern, baseName); matched {
+				return true
+			}
+			continue
+		}
+		if matchGlobSegments(strings.Split(pattern, "/"), parts) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchGlobSegments(patternParts, pathParts []string) bool {
+	if len(patternParts) == 0 {
+		return len(pathParts) == 0
+	}
+	if patternParts[0] == "**" {
+		if matchGlobSegments(patternParts[1:], pathParts) {
+			return true
+		}
+		if len(pathParts) > 0 {
+			return matchGlobSegments(patternParts, pathParts[1:])
+		}
+		return false
+	}
+	if len(pathParts) == 0 {
+		return false
+	}
+	matched, err := pathpkg.Match(patternParts[0], pathParts[0])
+	if err != nil || !matched {
+		return false
+	}
+	return matchGlobSegments(patternParts[1:], pathParts[1:])
+}
+
+func (server *Server) listGitWorkspaceFiles(workspaceRoot string) ([]string, bool) {
+	files, err := gitLsFiles(workspaceRoot, server.respectGitignore)
+	if err != nil {
+		return nil, false
+	}
+
+	output, err := exec.Command("git", "-C", workspaceRoot, "submodule", "status", "--recursive").Output()
+	if err == nil {
+		for _, line := range strings.Split(strings.TrimSpace(string(output)), "\n") {
+			fields := strings.Fields(strings.TrimLeft(line, " +-"))
+			if len(fields) < 2 {
+				continue
+			}
+			submoduleDir := filepath.Join(workspaceRoot, filepath.FromSlash(fields[1]))
+			subFiles, subErr := gitLsFiles(submoduleDir, server.respectGitignore)
+			if subErr != nil {
+				continue
+			}
+			files = append(files, subFiles...)
+		}
+	}
+
+	if len(files) == 0 {
+		return nil, false
+	}
+	return files, true
+}
+
+func gitLsFiles(repoDir string, respectGitignore bool) ([]string, error) {
+	args := []string{"-C", repoDir, "ls-files", "-co"}
+	if respectGitignore {
+		args = append(args, "--exclude-standard")
+	}
+	output, err := exec.Command("git", args...).Output()
+	if err != nil {
+		return nil, err
+	}
+	trimmed := strings.TrimSpace(string(output))
+	if trimmed == "" {
+		return nil, nil
+	}
+	var files []string
+	for _, line := range strings.Split(trimmed, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		fullPath := filepath.Join(repoDir, filepath.FromSlash(line))
+		if info, statErr := os.Stat(fullPath); statErr != nil || info.IsDir() {
+			// Skip gitlink entries pointing at submodule directories; they are expanded above.
+			continue
+		}
+		files = append(files, fullPath)
+	}
 	return files, nil
+}
+
+// isFileIncludedInWorkspace reports whether filePath would be picked up by the
+// initial workspace scan (respecting ignore rules and custom filters).
+func (server *Server) isFileIncludedInWorkspace(rootDir, filePath string) bool {
+	rootDir = filepath.Clean(rootDir)
+	filePath = filepath.Clean(filePath)
+	rel, err := filepath.Rel(rootDir, filePath)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	if server.isCustomExcludedPath(rel) {
+		return false
+	}
+
+	if repoDir, ok := findGitRepoRoot(rootDir, filePath); ok {
+		repoRel, relErr := filepath.Rel(repoDir, filePath)
+		if relErr != nil {
+			return false
+		}
+		args := []string{"-C", repoDir, "ls-files", "-co"}
+		if server.respectGitignore {
+			args = append(args, "--exclude-standard")
+		}
+		args = append(args, "--", filepath.ToSlash(repoRel))
+		output, gitErr := exec.Command("git", args...).Output()
+		if gitErr == nil {
+			return strings.TrimSpace(string(output)) != ""
+		}
+	}
+
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	for _, part := range parts[:len(parts)-1] {
+		name := strings.ToLower(part)
+		if isVcsDirName(name) || (server.respectGitignore && isDefaultIgnoredDirName(name)) {
+			return false
+		}
+	}
+	return true
+}
+
+func findGitRepoRoot(stopDir, filePath string) (string, bool) {
+	dir := filepath.Dir(filePath)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+			return dir, true
+		}
+		if dir == stopDir {
+			return "", false
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
 }
 
 func parseFileList(toolName string, output []byte) ([]string, error) {
@@ -1210,6 +1620,8 @@ func parseFileList(toolName string, output []byte) ([]string, error) {
 // scanWorkspaceFile rescans a workspace file URI and drops any previous entries for that URI.
 func (server *Server) scanWorkspaceFile(fileURI string) error {
 	rootDir := fileURIToPath(server.rootURI)
+	started := time.Now()
+	server.logDetail("rescanning file: %s", fileURIToPath(fileURI))
 	entries, err := server.scanFile(fileURI, rootDir)
 	if err != nil {
 		return err
@@ -1224,12 +1636,15 @@ func (server *Server) scanWorkspaceFile(fileURI string) error {
 	}
 	server.tagEntries = append(newEntries, entries...)
 	server.mutex.Unlock()
+	server.logDetail("rescan complete: %s -> %d symbols (%.2fs)", fileURIToPath(fileURI), len(entries), time.Since(started).Seconds())
 	return nil
 }
 
 // scanRootlessFile updates tags for a file outside the workspace root.
 func (server *Server) scanRootlessFile(fileURI string) error {
 	baseDir := filepath.Dir(fileURIToPath(fileURI))
+	started := time.Now()
+	server.logDetail("scanning file: %s", fileURIToPath(fileURI))
 	entries, err := server.scanFile(fileURI, baseDir)
 	if err != nil {
 		return err
@@ -1238,6 +1653,7 @@ func (server *Server) scanRootlessFile(fileURI string) error {
 	server.mutex.Lock()
 	server.rootlessTags[fileURI] = entries
 	server.mutex.Unlock()
+	server.logDetail("scan complete: %s -> %d symbols (%.2fs)", fileURIToPath(fileURI), len(entries), time.Since(started).Seconds())
 	return nil
 }
 
@@ -2084,8 +2500,13 @@ func (server *Server) sendError(id *json.RawMessage, code int, message string, d
 
 // sendResponse writes a JSON-RPC response or notification to `server.output`.
 func (server *Server) sendResponse(resp any) {
+	if server.output == nil {
+		return
+	}
 	body, _ := json.Marshal(resp)
 
+	server.writeMutex.Lock()
+	defer server.writeMutex.Unlock()
 	fmt.Fprintf(server.output, "Content-Length: %d\r\n\r\n%s", len(body), string(body))
 }
 
