@@ -70,6 +70,16 @@ Most projects are completely indexed in less than 1s. If startup is slow for you
 - Limit which languages are being indexed with `--languages`. The option is passed through to ctags unchanged; for available options see the [universal-ctags manual](https://docs.ctags.io/en/latest/man/ctags.1.html#language-selection-and-mapping-options) on the topic.
 - Leverage an existing tagfile, so `ctags-lsp` doesn’t have to run `ctags` on startup, with `--tagfile`.
 
+### Workspace filtering
+
+By default, workspace scanning and rescans of opened/saved files respect Git ignore rules and include files from nested Git submodules. The behavior can be customized:
+
+- `--respect-gitignore=false` disables `.gitignore` filtering.
+- `--ignore-dir <name>` excludes a directory name anywhere in the workspace (repeatable).
+- `--exclude-pattern <glob>` excludes workspace-relative paths matching a glob such as `generated/**` or `*.gen.go` (repeatable; supports `*`, `?`, `[]`, and `**`).
+
+The same ignore rules are applied when new files are opened or existing files are saved. Indexing progress is reported through `window/logMessage` info notifications; detailed information such as per-batch file lists and rescan events uses the log level.
+
 ### Tagfiles
 
 You can use an existing tagfile with `--tagfile=<path>`. When set, the server parses the tagfile and skips the workspace scan. This is only intended as a fallback option to possibly improve performance, and should not be used otherwise.
@@ -90,10 +100,14 @@ Usage:
   ctags-lsp [options]
 
 Options:
-  --help               Show this help message
-  --version            Show version information
-  --ctags-bin <name>   Use custom ctags binary name (default: ctags)
-  --tagfile <path>     Use tagfile instead of scanning
-  --languages <value>  Pass through language filter list to ctags
-  --jobs <value>       Number of ctags processes (default: 8)
+  --help                     Show this help message
+  --version                  Show version information
+  --ctags-bin <name>         Use custom ctags binary name (default: ctags)
+  --tagfile <path>           Use tagfile instead of scanning
+  --languages <value>        Pass through language filter list to ctags
+  --jobs <value>             Number of ctags processes (default: 8)
+  --respect-gitignore[=bool] Respect .gitignore during workspace scanning (default: true)
+  --ignore-dir <name>        Exclude a directory name anywhere in the workspace (repeatable)
+  --exclude-pattern <glob>   Exclude workspace-relative paths matching a glob (repeatable;
+                             supports * ? [] and **)
 ```
